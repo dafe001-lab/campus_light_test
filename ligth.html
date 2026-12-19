@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Light status</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  :root {
+    --page: #e8ebef;
+    --ink: #1c2230;
+    --muted: #5d6676;
+    --lit: #f5c63d;
+    --lit-ink: #2a2105;
+    --dark: #2b3445;
+    --dark-ink: #e6eaf1;
+    --ok: #2f8f5b;
+    --bad: #b3402f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --page: #161a22; --ink: #e6eaf1; --muted: #99a3b5; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font-family: "Bricolage Grotesque", system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.45;
+  }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; margin-bottom: 24px; }
+  h1 { margin: 0; font-size: clamp(28px, 5vw, 44px); font-weight: 800; letter-spacing: -0.02em; }
+  #conn { font-size: 15px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+  #conn::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  #conn.up::before { background: var(--ok); }
+  #conn.down::before { background: var(--bad); }
+
+  #notice { display: none; margin: 0 0 24px; padding: 14px 16px; border-left: 4px solid var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); font-size: 15px; }
+  #notice.show { display: block; }
+
+  #devices { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+  .device { padding: 22px 22px 18px; border-radius: 6px; transition: background-color .4s, color .4s; min-height: 170px; display: flex; flex-direction: column; justify-content: space-between; }
+  .device.on { background: var(--lit); color: var(--lit-ink); }
+  .device.off { background: var(--dark); color: var(--dark-ink); }
+  .name { font-size: 15px; font-weight: 600; opacity: .8; word-break: break-all; }
+  .state { font-size: clamp(40px, 8vw, 56px); font-weight: 800; letter-spacing: -0.03em; line-height: 1; margin: 18px 0 14px; }
+  .when { font-size: 14px; opacity: .78; }
+
+  #empty { margin: 48px 0; color: var(--muted); max-width: 46ch; }
+  #empty strong { display: block; color: var(--ink); font-size: 20px; margin-bottom: 4px; }
+  @media (prefers-reduced-motion: reduce) { .device { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Light status</h1>
+    <div id="conn" role="status">Connecting…</div>
+  </header>
+
+  <p id="notice"></p>
+  <section id="devices" aria-live="polite"></section>
+  <div id="empty">
+    <strong>No devices yet</strong>
+    Power on an ESP32 and it will appear here as soon as it reaches the broker.
+  </div>
+</main>
+
+<script>
+// ================== SETTINGS ==================
+// Address of Mosquitto's WebSocket listener (port 9001 in mosquitto.conf).
+//  - Testing on your own network: "ws://192.168.1.50:9001"  (use your PC's IP)
+//  - Once the page is on GitHub Pages (https), the browser only allows secure
+//    "wss://" addresses, e.g. "wss://mqtt.yourdomain.com"
+const BROKER_URL ="ws://localhost:9001";
+const TOPIC = "light/+/status";
+// ==============================================
+
+const connEl = document.getElementById("conn");
+const noticeEl = document.getElementById("notice");
+const devicesEl = document.getElementById("devices");
+const emptyEl = document.getElementById("empty");
+const devices = new Map(); // id -> { on: bool, at: Date, retained: bool }
+
+function setConn(text, cls) { connEl.textContent = text; connEl.className = cls || ""; }
+function showNotice(text) { noticeEl.textContent = text; noticeEl.classList.toggle("show", !!text); }
+
+if (location.protocol === "https:" && BROKER_URL.startsWith("ws://")) {
+  showNotice("This page is served over https, so the browser blocks the plain ws:// broker address. Set BROKER_URL to a secure wss:// address, or open the page over http on your local network for testing.");
+}
+
+function ago(date) {
+  const s = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
+  if (s < 60) return "just now";
+  const m = Math.round(s / 60);
+  if (m < 60) return m + " min ago";
+  const h = Math.round(m / 60);
+  if (h < 24) return h + " h ago";
+  return Math.round(h / 24) + " d ago";
+}
+
+function render() {
+  const ids = [...devices.keys()].sort();
+  emptyEl.style.display = ids.length ? "none" : "block";
+  devicesEl.replaceChildren(...ids.map(id => {
+    const d = devices.get(id);
+    const card = document.createElement("article");
+    card.className = "device " + (d.on ? "on" : "off");
+
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = id;
+
+    const state = document.createElement("div");
+    state.className = "state";
+    state.textContent = d.on ? "Light on" : "Light off";
+
+    const when = document.createElement("div");
+    when.className = "when";
+    when.textContent = d.retained
+      ? "Status when you opened this page"
+      : (d.on ? "Power came back " : "Power went off ") + ago(d.at);
+
+    card.append(name, state, when);
+    return card;
+  }));
+}
+
+const client = mqtt.connect(BROKER_URL, {
+  clientId: "web_" + Math.random().toString(16).slice(2, 10),
+  reconnectPeriod: 3000,
+  connectTimeout: 8000
+});
+
+client.on("connect", () => {
+  setConn("Connected to broker", "up");
+  if (!location.protocol.startsWith("https") || !BROKER_URL.startsWith("ws://")) showNotice("");
+  client.subscribe(TOPIC);
+});
+client.on("reconnect", () => setConn("Reconnecting…", "down"));
+client.on("offline", () => setConn("Broker unreachable", "down"));
+client.on("close", () => setConn("Disconnected", "down"));
+client.on("error", err => console.error("MQTT error:", err));
+
+client.on("message", (topic, payload, packet) => {
+  const parts = topic.split("/");
+  if (parts.length !== 3) return;
+  const text = payload.toString();
+  if (text !== "online" && text !== "offline") return;
+  devices.set(parts[1], { on: text === "online", at: new Date(), retained: !!packet.retain });
+  render();
+});
+
+// keep "x min ago" text fresh
+setInterval(render, 30000);
+render();
+</script>
+</body>
+</html>
